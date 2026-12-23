@@ -1,0 +1,8 @@
+# 本机个人配置 / 运行产物
+keymap.ini
+bihua-debug.log
+selftest*.txt
+*.bak
+*.bak-*
+bin/
+obj/
