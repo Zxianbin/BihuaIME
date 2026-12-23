@@ -150,3 +150,9 @@ $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
   没有当前笔画时非映射键全部 `CallNextHookEx`；有当前笔画时 Esc 清当前笔画并吞掉 Esc，其它非命令键清当前笔画后
   仍放行（和系统输入法共存），原命令键继续选字/翻页/删画。设置窗口打开只 `paused`+清当前笔画，`active` 保持。
   回调里加 `swallowUp.Contains(vk)` 防止按住 Esc 等键时自动重复穿透。
+
+## 许可证
+
+本项目以 [GNU General Public License v3.0](LICENSE) 发布。
+
+字库数据由 cnchar-order 与 SUBTLEX-CH 生成，归各自原作者所有。
