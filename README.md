@@ -1,7 +1,9 @@
 # BihuaIME — 笔画输入法（Windows 绿色小工具）
 
-用全局键盘钩子 + 候选窗 + `SendInput` 实现的笔画输入法，不写系统输入法列表，
-双击 `BihuaIME.exe` 就能用（普通用户权限即可，不需要管理员）。
+BihuaIME 是 Windows 10/11 下的绿色单文件笔画输入小工具：用全局键盘钩子 + 候选窗 + `SendInput` 实现，不写系统输入法列表。
+双击 `BihuaIME.exe` 就能用（普通用户权限即可，不需要管理员）；支持横、竖、撇、点、折五种笔画输入和通配键，键位可自定义。
+
+**关键词 / Keywords**：BihuaIME · 笔画输入法 · 笔画输入 · 笔画打字 · Windows 10/11 · 绿色单文件 · 免安装 · 免管理员 · 通配键 · 自定义键位 · 全局键盘钩子 · 候选窗 · .NET WinForms · Chinese stroke input method
 
 ## 下载
 
