@@ -12,7 +12,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 jobs:
   upload:
@@ -29,8 +28,3 @@ jobs:
           fi
           echo "Uploading BihuaIME.exe to release $TAG"
           gh release upload "$TAG" BihuaIME.exe --clobber
-      - name: Remove old failed About run
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api -X DELETE "repos/${{ github.repository }}/actions/runs/51402106072" || true
