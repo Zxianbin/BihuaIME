@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -13,21 +14,25 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("BihuaIME")]
-[assembly: AssemblyDescription("Windows 五笔画输入小工具：全局键盘钩子 + 候选窗，支持通配键，不安装、不联网")]
+[assembly: AssemblyDescription("Windows 10/11 笔画输入小工具：全局键盘钩子 + 候选窗，支持通配键，不安装、不联网")]
 [assembly: AssemblyCompany("作者：Zxianbin")]
 [assembly: AssemblyProduct("BihuaIME 笔画输入法")]
 [assembly: AssemblyCopyright("Copyright © 2026 Zxianbin")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0.0-6.12.18")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyInformationalVersion("1.0.1")]
 
 namespace BihuaIME
 {
     internal static class NativeMethods
     {
         public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+        public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
         public const int WH_KEYBOARD_LL = 13;
+        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
         public const int WM_KEYDOWN = 0x0100;
         public const int WM_KEYUP = 0x0101;
         public const int WM_SYSKEYDOWN = 0x0104;
@@ -125,6 +130,12 @@ namespace BihuaIME
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UnhookWindowsHookEx(IntPtr hhk);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
         [DllImport("user32.dll")]
         public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -154,6 +165,9 @@ namespace BihuaIME
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        public static extern bool DestroyIcon(IntPtr hIcon);
     }
 
     internal sealed class Entry
@@ -1085,12 +1099,19 @@ namespace BihuaIME
 
         private readonly CandidateWindow window;
         private readonly NotifyIcon tray;
+        private Icon trayIconOn;
+        private Icon trayIconOff;
+        private bool trayIconShowsActive;
         private readonly ContextMenuStrip menu;
         private readonly ToolStripMenuItem strokeItem;
         private readonly ToolStripMenuItem systemItem;
         private readonly ToolStripMenuItem startupItem;
         private static NativeMethods.LowLevelKeyboardProc hookProc;
+        private static NativeMethods.WinEventDelegate winEventProc;
         private static bool injecting;
+        private IntPtr winEventHook = IntPtr.Zero;
+        private System.Windows.Forms.Timer rearmTimer;
+        private int selfPid;
         private readonly HashSet<int> downKeys = new HashSet<int>();
         private readonly HashSet<int> swallowUp = new HashSet<int>();
         private IntPtr hook = IntPtr.Zero;
@@ -1132,7 +1153,11 @@ namespace BihuaIME
             try
             {
                 Icon ic = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-                tray.Icon = ic ?? SystemIcons.Application;
+                if (ic == null) ic = SystemIcons.Application;
+                trayIconOn = ic;
+                trayIconOff = MakeGrayIcon(ic) ?? ic;
+                tray.Icon = trayIconOff;
+                trayIconShowsActive = false;
             }
             catch
             {
@@ -1181,7 +1206,7 @@ namespace BihuaIME
                 string ver = Application.ProductVersion;
                 MessageBox.Show(
                     "BihuaIME 笔画输入法  " + ver + "\n\n" +
-                    "Windows 五笔画输入小工具：全局键盘钩子 + 候选窗。\n" +
+                    "Windows 10/11 笔画输入小工具：全局键盘钩子 + 候选窗。\n" +
                     "不安装、不联网、不记录输入。\n\n" +
                     "字库：cnchar-order（笔顺）+ SUBTLEX-CH（字频）\n" +
                     "作者：Zxianbin",
@@ -1212,6 +1237,32 @@ namespace BihuaIME
                 NativeMethods.GetModuleHandle(null),
                 0);
             Dbg.Log("hook=" + hook.ToInt64() + " err=" + Marshal.GetLastWin32Error());
+
+            selfPid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            if (hook != IntPtr.Zero)
+            {
+                // Some foreground apps (Chromium/Electron/WebView2/Tauri 2 windows that install
+                // their own WH_KEYBOARD_LL hook) make Windows stop calling low-level hooks.
+                // Re-installing the hook when another app comes to the front re-arms delivery.
+                winEventProc = new NativeMethods.WinEventDelegate(OnForegroundChanged);
+                winEventHook = NativeMethods.SetWinEventHook(
+                    NativeMethods.EVENT_SYSTEM_FOREGROUND,
+                    NativeMethods.EVENT_SYSTEM_FOREGROUND,
+                    IntPtr.Zero,
+                    winEventProc,
+                    0,
+                    0,
+                    NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
+                Dbg.Log("winEventHook=" + winEventHook.ToInt64() + " err=" + Marshal.GetLastWin32Error());
+
+                rearmTimer = new System.Windows.Forms.Timer();
+                rearmTimer.Interval = 1500;
+                rearmTimer.Tick += delegate
+                {
+                    rearmTimer.Stop();
+                    if (!IsOwnProcessForeground()) SwapKeyboardHook();
+                };
+            }
 
             Application.ApplicationExit += delegate { Cleanup(); };
 
@@ -1252,6 +1303,15 @@ namespace BihuaIME
                 s = "笔画输入法 · 系统输入（点击开启笔画输入）";
             }
             tray.Text = s;
+            if ((active ? trayIconOn : trayIconOff) != null)
+            {
+                if (active != trayIconShowsActive)
+                {
+                    tray.Icon = active ? trayIconOn : trayIconOff;
+                    trayIconShowsActive = active;
+                    Dbg.Log("tray icon " + (active ? "on" : "off"));
+                }
+            }
             SyncMenu();
         }
 
@@ -1287,6 +1347,39 @@ namespace BihuaIME
                 }
             };
             trayPromoteTimer.Start();
+        }
+
+        private static Icon MakeGrayIcon(Icon source)
+        {
+            using (Bitmap src = source.ToBitmap())
+            using (Bitmap gray = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(gray))
+                using (ImageAttributes ia = new ImageAttributes())
+                {
+                    ColorMatrix cm = new ColorMatrix(new float[][]
+                    {
+                        new float[] { 0.299f, 0.299f, 0.299f, 0f, 0f },
+                        new float[] { 0.587f, 0.587f, 0.587f, 0f, 0f },
+                        new float[] { 0.114f, 0.114f, 0.114f, 0f, 0f },
+                        new float[] { 0f, 0f, 0f, 1f, 0f },
+                        new float[] { 0f, 0f, 0f, 0f, 1f }
+                    });
+                    ia.SetColorMatrix(cm);
+                    g.DrawImage(src, new Rectangle(0, 0, src.Width, src.Height),
+                        0, 0, src.Width, src.Height, GraphicsUnit.Pixel, ia);
+                }
+                IntPtr h = gray.GetHicon();
+                try
+                {
+                    using (Icon tmp = Icon.FromHandle(h))
+                        return (Icon)tmp.Clone();
+                }
+                finally
+                {
+                    NativeMethods.DestroyIcon(h);
+                }
+            }
         }
 
         private void RefreshTrayIcon()
@@ -1560,6 +1653,63 @@ namespace BihuaIME
             }
 
             return NativeMethods.CallNextHookEx(hook, nCode, wParam, lParam);
+        }
+
+        private bool IsOwnProcessForeground()
+        {
+            try
+            {
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                if (fg == IntPtr.Zero) return false;
+                uint pid;
+                NativeMethods.GetWindowThreadProcessId(fg, out pid);
+                return (int)pid == selfPid;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void OnForegroundChanged(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            Dbg.Log("foreground changed hwnd=" + hwnd.ToInt64());
+            SwapKeyboardHook();
+            if (rearmTimer != null)
+            {
+                rearmTimer.Stop();
+                rearmTimer.Start();
+            }
+        }
+
+        // Install the new hook first, then drop the old one (no message pump in between),
+        // so a key held across the swap is neither lost nor seen twice.
+        private void SwapKeyboardHook()
+        {
+            try
+            {
+                if (hookProc == null) return;
+                IntPtr newHook = NativeMethods.SetWindowsHookEx(
+                    NativeMethods.WH_KEYBOARD_LL,
+                    hookProc,
+                    NativeMethods.GetModuleHandle(null),
+                    0);
+                if (newHook == IntPtr.Zero)
+                {
+                    Dbg.Log("rearm failed err=" + Marshal.GetLastWin32Error());
+                    return;
+                }
+                IntPtr old = hook;
+                hook = newHook;
+                if (old != IntPtr.Zero)
+                    NativeMethods.UnhookWindowsHookEx(old);
+                Dbg.Log("rearmed hook=" + newHook.ToInt64());
+            }
+            catch (Exception ex)
+            {
+                Dbg.Log("rearm ERROR " + ex);
+            }
         }
 
         private void ToggleMode()
@@ -1845,6 +1995,16 @@ namespace BihuaIME
         {
             if (cleanedUp) return;
             cleanedUp = true;
+            try
+            {
+                if (rearmTimer != null) rearmTimer.Stop();
+                if (winEventHook != IntPtr.Zero)
+                {
+                    NativeMethods.UnhookWinEvent(winEventHook);
+                    winEventHook = IntPtr.Zero;
+                }
+            }
+            catch { }
             try
             {
                 if (hook != IntPtr.Zero)
