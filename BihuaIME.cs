@@ -18,9 +18,9 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("作者：Zxianbin")]
 [assembly: AssemblyProduct("BihuaIME 笔画输入法")]
 [assembly: AssemblyCopyright("Copyright © 2026 Zxianbin")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
-[assembly: AssemblyInformationalVersion("1.0.1")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyInformationalVersion("1.0.2")]
 
 namespace BihuaIME
 {
@@ -229,6 +229,37 @@ namespace BihuaIME
         public static readonly int[] Defaults = { 0x31, 0x32, 0x33, 0x34, 0x35, 0x22 };
         public static readonly int[] Keys = (int[])Defaults.Clone();
         public static readonly string[] StrokeNames = { "横", "竖", "撇", "点", "折", "通配" };
+        private static readonly int[][] CandidateKeyVks =
+        {
+            new int[] { 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39 },
+            new int[] { 0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4F },
+            new int[] { 0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C }
+        };
+        private static readonly int[] CandidateNumpadVks =
+            { 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69 };
+        private static readonly string[] CandidateModeTokens = { "1-9", "q-o", "a-l" };
+        private static int candidateMode;
+
+        public static int CandidateMode
+        {
+            get { return candidateMode; }
+        }
+
+        public static string CandidateModeToken
+        {
+            get { return CandidateModeTokens[candidateMode]; }
+        }
+
+        public static string CandidateModeLabel(int mode)
+        {
+            switch (mode)
+            {
+                case 0: return "1-9（数字）";
+                case 1: return "q-o（Q W E R T Y U I O）";
+                case 2: return "a-l（A S D F G H J K L）";
+            }
+            return "";
+        }
 
         public static string FilePath
         {
@@ -359,6 +390,52 @@ namespace BihuaIME
             return 0;
         }
 
+        // 当前候选键方案下，vk 对应的候选位置（从 0 开始）；不是候选键返回 -1。
+        public static int CandidateIndexForVk(int vk)
+        {
+            int[] keys = CandidateKeyVks[candidateMode];
+            for (int i = 0; i < keys.Length; i++)
+                if (keys[i] == vk) return i;
+            if (candidateMode == 0)
+            {
+                for (int i = 0; i < CandidateNumpadVks.Length; i++)
+                    if (CandidateNumpadVks[i] == vk) return i;
+            }
+            return -1;
+        }
+
+        public static string CandidateKeyLabel(int index)
+        {
+            if (index < 0 || index >= 9) return "";
+            return KeyLabel(CandidateKeyVks[candidateMode][index]);
+        }
+
+        // 当前候选键里已被设成笔画/通配键的那些（映射优先，会在选字之前当笔画）。
+        public static string CandidateConflictText()
+        {
+            StringBuilder sb = new StringBuilder();
+            int[] keys = CandidateKeyVks[candidateMode];
+            for (int i = 0; i < keys.Length; i++)
+                AppendCandidateConflict(sb, keys[i]);
+            if (candidateMode == 0)
+            {
+                for (int i = 0; i < CandidateNumpadVks.Length; i++)
+                    AppendCandidateConflict(sb, CandidateNumpadVks[i]);
+            }
+            return sb.ToString();
+        }
+
+        private static void AppendCandidateConflict(StringBuilder sb, int vk)
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                if (Keys[i] != vk) continue;
+                if (sb.Length > 0) sb.Append('、');
+                sb.Append(KeyLabel(vk)).Append("（").Append(StrokeNames[i]).Append("）");
+                return;
+            }
+        }
+
         public static bool IsValid(int[] keys)
         {
             if (keys == null || keys.Length != 6) return false;
@@ -373,9 +450,14 @@ namespace BihuaIME
 
         public static void Load()
         {
+            int loadedMode = 0;
             try
             {
-                if (!File.Exists(FilePath)) return;
+                if (!File.Exists(FilePath))
+                {
+                    candidateMode = 0;
+                    return;
+                }
                 int[] loaded = (int[])Defaults.Clone();
                 string[] lines = File.ReadAllLines(FilePath, Encoding.UTF8);
                 for (int i = 0; i < lines.Length; i++)
@@ -386,6 +468,13 @@ namespace BihuaIME
                     if (eq < 0) continue;
                     string name = s.Substring(0, eq).Trim().ToLowerInvariant();
                     string val = s.Substring(eq + 1).Trim();
+                    if (name == "candidatekeys")
+                    {
+                        int mode = ParseCandidateMode(val);
+                        if (mode >= 0) loadedMode = mode;
+                        else Dbg.Log("KeyMap unknown candidatekeys=" + val);
+                        continue;
+                    }
                     int idx = -1;
                     if (name == "stroke1") idx = 0;
                     else if (name == "stroke2") idx = 1;
@@ -398,6 +487,7 @@ namespace BihuaIME
                     if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out code) && IsAllowed(code))
                         loaded[idx] = code;
                 }
+                candidateMode = loadedMode;
                 if (IsValid(loaded))
                     Array.Copy(loaded, Keys, 6);
                 else
@@ -408,9 +498,21 @@ namespace BihuaIME
             }
             catch (Exception ex)
             {
+                candidateMode = 0;
                 Array.Copy(Defaults, Keys, 6);
                 Dbg.Log("KeyMap.Load ERROR " + ex);
             }
+        }
+
+        private static int ParseCandidateMode(string val)
+        {
+            switch ((val ?? "").Trim().ToLowerInvariant())
+            {
+                case "1-9": return 0;
+                case "q-o": return 1;
+                case "a-l": return 2;
+            }
+            return -1;
         }
 
         public static bool TryApply(int[] newKeys, out string error)
@@ -421,6 +523,33 @@ namespace BihuaIME
                 error = "笔画键和通配键不能重复，且不能是 Ctrl/Alt/Shift/Win 这些纯修饰键或鼠标键。";
                 return false;
             }
+            if (!WriteConfig(newKeys, candidateMode, out error)) return false;
+            Array.Copy(newKeys, Keys, 6);
+            return true;
+        }
+
+        public static bool TrySetCandidateMode(int mode, out string error)
+        {
+            error = "";
+            if (mode < 0 || mode >= CandidateModeTokens.Length)
+            {
+                error = "未知的候选键方案。";
+                return false;
+            }
+            if (mode == candidateMode) return true;
+            if (!WriteConfig(Keys, mode, out error)) return false;
+            candidateMode = mode;
+            return true;
+        }
+
+        private static bool WriteConfig(int[] keys, int mode, out string error)
+        {
+            error = "";
+            if (mode < 0 || mode >= CandidateModeTokens.Length)
+            {
+                error = "未知的候选键方案。";
+                return false;
+            }
             try
             {
                 StringBuilder sb = new StringBuilder();
@@ -429,9 +558,10 @@ namespace BihuaIME
                 sb.AppendLine("# stroke1..stroke5 分别对应 横 竖 撇 点 折；stroke6 是通配（匹配任意一笔）；等号右边是虚拟键码。");
                 for (int i = 0; i < 6; i++)
                     sb.AppendLine("stroke" + (i + 1).ToString(CultureInfo.InvariantCulture) + "=" +
-                        newKeys[i].ToString(CultureInfo.InvariantCulture));
+                        keys[i].ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("# 候选键方案；1-9=数字（主键盘和小键盘），q-o=Q W E R T Y U I O，a-l=A S D F G H J K L。");
+                sb.AppendLine("candidatekeys=" + CandidateModeTokens[mode]);
                 File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
-                Array.Copy(newKeys, Keys, 6);
                 return true;
             }
             catch (Exception ex)
@@ -443,6 +573,7 @@ namespace BihuaIME
 
         public static bool IsImeFunctionKey(int vk)
         {
+            if (CandidateIndexForVk(vk) >= 0) return true;
             switch (vk)
             {
                 case 0x08: // Backspace
@@ -566,6 +697,7 @@ namespace BihuaIME
         private readonly Font charFont;
         private readonly Font pyFont;
         private readonly Font headerFont;
+        private readonly Font numberFont;
         private readonly StringFormat centerFmt;
         private readonly StringFormat headerFmt;
         private readonly int pad;
@@ -575,6 +707,7 @@ namespace BihuaIME
         private readonly SolidBrush inkBrush;
         private readonly SolidBrush grayBrush;
         private readonly SolidBrush hiBrush;
+        private readonly SolidBrush numberBrush;
         private readonly Pen hiPen;
         private readonly Size fullSize;
 
@@ -598,6 +731,7 @@ namespace BihuaIME
             charFont = new Font("Microsoft YaHei UI", 18f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
             pyFont = new Font("Microsoft YaHei UI", 9.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
             headerFont = new Font("Microsoft YaHei UI", 11f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
+            numberFont = new Font("Microsoft YaHei UI", 10f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
 
             pad = Math.Max(4, (int)Math.Round(8 * scale));
             headerH = headerFont.Height + (int)Math.Round(8 * scale);
@@ -630,6 +764,7 @@ namespace BihuaIME
             inkBrush = new SolidBrush(Color.FromArgb(28, 30, 34));
             grayBrush = new SolidBrush(Color.FromArgb(108, 118, 132));
             hiBrush = new SolidBrush(Color.FromArgb(214, 232, 255));
+            numberBrush = new SolidBrush(Color.FromArgb(80, 112, 162));
             hiPen = new Pen(Color.FromArgb(100, 150, 230), Math.Max(1f, scale));
         }
 
@@ -655,6 +790,12 @@ namespace BihuaIME
             if (m.Msg == NativeMethods.WM_MOUSEACTIVATE)
             {
                 m.Result = (IntPtr)NativeMethods.MA_NOACTIVATE;
+                return;
+            }
+            // 提示条只是提示，不要挡住下面的窗口/托盘图标。
+            if (m.Msg == 0x0084 && hintMode)
+            {
+                m.Result = (IntPtr)(-1); // HTTRANSPARENT
                 return;
             }
             base.WndProc(ref m);
@@ -698,6 +839,7 @@ namespace BihuaIME
             if (w < (int)(260 * scale)) w = (int)(260 * scale);
             ClientSize = new Size(w, pad * 2 + headerH);
             Point target = ComputeLocation(anchor);
+            Dbg.Log("ShowHint target=" + target.X + "," + target.Y + " size=" + Width + "x" + Height + " anchor=" + anchor.X + "," + anchor.Y);
             if (!Visible)
             {
                 Location = target;
@@ -749,10 +891,16 @@ namespace BihuaIME
         private Point ComputeLocation(Point anchor)
         {
             Rectangle wa = Screen.FromPoint(anchor).WorkingArea;
+            int margin = (int)Math.Round(8 * scale);
             int x = anchor.X;
-            int y = anchor.Y + (int)Math.Round(8 * scale);
-            if (y + Height > wa.Bottom) y = anchor.Y - Height - (int)Math.Round(24 * scale);
+            int y = anchor.Y + margin;
+            if (y + Height > wa.Bottom - margin)
+            {
+                y = anchor.Y - Height - (int)Math.Round(24 * scale);
+                if (y < wa.Top + margin) y = wa.Bottom - margin - Height;
+            }
             if (y < wa.Top) y = wa.Top;
+            if (y + Height > wa.Bottom) y = Math.Max(wa.Top, wa.Bottom - Height);
             if (x + Width > wa.Right) x = wa.Right - Width;
             if (x < wa.Left) x = wa.Left;
             return new Point(x, y);
@@ -832,6 +980,11 @@ namespace BihuaIME
                 RectangleF pyRect = new RectangleF(r.X, r.Y + 1f * scale, r.Width, pyH);
                 g.DrawString(en.Pinyin, pyFont, grayBrush, pyRect, centerFmt);
 
+                RectangleF numberRect = new RectangleF(
+                    r.X + 3f * scale, r.Y + 1f * scale, 16f * scale, pyH);
+                g.DrawString(KeyMap.CandidateKeyLabel(i), numberFont,
+                    numberBrush, numberRect, headerFmt);
+
                 RectangleF chRect = new RectangleF(r.X, r.Y + pyH, r.Width, r.Height - pyH);
                 g.DrawString(en.Char, charFont, inkBrush, chRect, centerFmt);
             }
@@ -840,6 +993,7 @@ namespace BihuaIME
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+            Dbg.Log("cand MouseDown hint=" + hintMode + " loc=" + e.Location + " code=" + code + " cand=" + candidates.Count);
             if (e.Button != MouseButtons.Left) return;
             for (int i = 0; i < PageSize; i++)
             {
@@ -864,7 +1018,7 @@ namespace BihuaIME
         private readonly Font uiFont;
         private readonly Font smallFont;
         private int captureIndex = -1;
-        private const string IdleNote = "开启后一直保持，关闭请点托盘『笔』图标；其他按键照常输入。若把选字/翻页/删除/取消键设为笔画键，它会优先当笔画。";
+        private const string IdleNote = "开启后一直保持，关闭请点托盘『笔』图标；其他按键照常输入。若把选字键（当前候选键）/翻页/删除/取消键设为笔画或通配键，它会优先当笔画。";
 
         public SettingsForm()
         {
@@ -1102,10 +1256,12 @@ namespace BihuaIME
         private Icon trayIconOn;
         private Icon trayIconOff;
         private bool trayIconShowsActive;
+        private bool trayLeftHandled;
         private readonly ContextMenuStrip menu;
         private readonly ToolStripMenuItem strokeItem;
         private readonly ToolStripMenuItem systemItem;
         private readonly ToolStripMenuItem startupItem;
+        private readonly ToolStripMenuItem[] candidateModeItems = new ToolStripMenuItem[3];
         private static NativeMethods.LowLevelKeyboardProc hookProc;
         private static NativeMethods.WinEventDelegate winEventProc;
         private static bool injecting;
@@ -1124,6 +1280,7 @@ namespace BihuaIME
         private bool uiScheduled;
         private bool cleanedUp;
         private bool hintActive;
+        private bool needRefresh;
         private readonly System.Windows.Forms.Timer hintTimer;
         private bool paused;
         private bool settingsOpen;
@@ -1179,6 +1336,17 @@ namespace BihuaIME
             settingsItem.Click += delegate { OpenSettings(); };
             menu.Items.Add(settingsItem);
 
+            ToolStripMenuItem candidateItem = new ToolStripMenuItem("候选键设置");
+            for (int i = 0; i < candidateModeItems.Length; i++)
+            {
+                int mode = i;
+                ToolStripMenuItem modeItem = new ToolStripMenuItem(KeyMap.CandidateModeLabel(mode));
+                modeItem.Click += delegate { SetCandidateMode(mode); };
+                candidateModeItems[i] = modeItem;
+                candidateItem.DropDownItems.Add(modeItem);
+            }
+            menu.Items.Add(candidateItem);
+
             startupItem = new ToolStripMenuItem("开机自动启动");
             startupItem.CheckOnClick = true;
             startupItem.Checked = IsStartupEnabled();
@@ -1222,9 +1390,28 @@ namespace BihuaIME
 
             Dbg.Log("menu built");
             tray.ContextMenuStrip = menu;
+            tray.MouseDown += delegate(object sender, MouseEventArgs e)
+            {
+                Dbg.Log("tray MouseDown " + e.Button);
+                if (e.Button == MouseButtons.Left)
+                {
+                    trayLeftHandled = true;
+                    ToggleMode();
+                }
+            };
+            tray.MouseUp += delegate(object sender, MouseEventArgs e)
+            {
+                Dbg.Log("tray MouseUp " + e.Button);
+            };
             tray.MouseClick += delegate(object sender, MouseEventArgs e)
             {
-                if (e.Button == MouseButtons.Left) ToggleMode();
+                Dbg.Log("tray MouseClick " + e.Button);
+                if (e.Button == MouseButtons.Left && !trayLeftHandled) ToggleMode();
+                trayLeftHandled = false;
+            };
+            tray.MouseDoubleClick += delegate(object sender, MouseEventArgs e)
+            {
+                Dbg.Log("tray MouseDoubleClick " + e.Button);
             };
             Dbg.Log("before tray visible");
             tray.Visible = true;
@@ -1256,12 +1443,15 @@ namespace BihuaIME
                 Dbg.Log("winEventHook=" + winEventHook.ToInt64() + " err=" + Marshal.GetLastWin32Error());
 
                 rearmTimer = new System.Windows.Forms.Timer();
-                rearmTimer.Interval = 1500;
+                rearmTimer.Interval = 1000;
                 rearmTimer.Tick += delegate
                 {
-                    rearmTimer.Stop();
-                    if (!IsOwnProcessForeground()) SwapKeyboardHook();
+                    // Windows can silently stop calling low-level hooks while some
+                    // Chromium/WebView2 apps are in front. Keep a fresh hook while
+                    // we are enabled and another app is in the foreground.
+                    if (active && !paused && !IsOwnProcessForeground()) SwapKeyboardHook();
                 };
+                rearmTimer.Start();
             }
 
             Application.ApplicationExit += delegate { Cleanup(); };
@@ -1287,6 +1477,35 @@ namespace BihuaIME
             if (strokeItem != null) strokeItem.Checked = active;
             if (systemItem != null) systemItem.Checked = !active;
             if (startupItem != null) startupItem.Checked = IsStartupEnabled();
+            for (int i = 0; i < candidateModeItems.Length; i++)
+            {
+                if (candidateModeItems[i] != null)
+                    candidateModeItems[i].Checked = (KeyMap.CandidateMode == i);
+            }
+        }
+
+        private void SetCandidateMode(int mode)
+        {
+            if (KeyMap.CandidateMode == mode) return;
+            string error;
+            if (!KeyMap.TrySetCandidateMode(mode, out error))
+            {
+                MessageBox.Show("保存候选键设置失败：" + error, "笔画输入法");
+                SyncMenu();
+                return;
+            }
+            SyncMenu();
+            ScheduleUi();
+
+            string conflicts = KeyMap.CandidateConflictText();
+            if (conflicts.Length > 0)
+            {
+                MessageBox.Show(
+                    "候选键已切换为「" + KeyMap.CandidateModeLabel(mode) + "」，并保存到 keymap.ini。\n\n" +
+                    "但这些键现在是笔画/通配键，仍会优先当笔画，不能用来选字：\n" + conflicts + "\n\n" +
+                    "可以在「按键设置…」里更换这些笔画键。",
+                    "候选键设置", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
         }
 
         private void UpdateTrayText()
@@ -1560,6 +1779,7 @@ namespace BihuaIME
 
         private static bool IsCommandKey(int vk)
         {
+            if (KeyMap.CandidateIndexForVk(vk) >= 0) return true;
             switch (vk)
             {
                 case 0x08: // Backspace
@@ -1676,11 +1896,6 @@ namespace BihuaIME
         {
             Dbg.Log("foreground changed hwnd=" + hwnd.ToInt64());
             SwapKeyboardHook();
-            if (rearmTimer != null)
-            {
-                rearmTimer.Stop();
-                rearmTimer.Start();
-            }
         }
 
         // Install the new hook first, then drop the old one (no message pump in between),
@@ -1721,6 +1936,7 @@ namespace BihuaIME
             total = 0;
             page = 0;
             hi = 0;
+            needRefresh = false;
             hintActive = active;
             hintTimer.Stop();
             if (active) hintTimer.Start();
@@ -1740,6 +1956,7 @@ namespace BihuaIME
             total = 0;
             page = 0;
             hi = 0;
+            needRefresh = false;
             hintActive = false;
             hintTimer.Stop();
             ScheduleUi();
@@ -1751,8 +1968,17 @@ namespace BihuaIME
             Dbg.Log("AddStroke code=" + code);
             hintActive = false;
             hintTimer.Stop();
-            RefreshCandidates();
+            needRefresh = true;
             ScheduleUi();
+        }
+
+        private void EnsureCandidates()
+        {
+            if (needRefresh)
+            {
+                RefreshCandidates();
+                needRefresh = false;
+            }
         }
 
         private void RefreshCandidates()
@@ -1774,6 +2000,14 @@ namespace BihuaIME
 
         private void HandleCommand(int vk)
         {
+            EnsureCandidates();
+            int slot = KeyMap.CandidateIndexForVk(vk);
+            if (slot >= 0)
+            {
+                int idx = page * PageSize + slot;
+                if (idx < candidates.Count) PickIndex(idx);
+                return;
+            }
             switch (vk)
             {
                 case 0x20: // 空格
@@ -1803,7 +2037,7 @@ namespace BihuaIME
                     break;
                 case 0x08: // Backspace 删一笔
                     code = code.Substring(0, code.Length - 1);
-                    RefreshCandidates();
+                    needRefresh = true;
                     ScheduleUi();
                     break;
             }
@@ -1871,6 +2105,7 @@ namespace BihuaIME
             total = 0;
             page = 0;
             hi = 0;
+            needRefresh = false;
             hintActive = false;
             hintTimer.Stop();
             ScheduleUi();
@@ -1910,6 +2145,7 @@ namespace BihuaIME
                     UpdateTrayText();
                     return;
                 }
+                EnsureCandidates();
                 Point anchor = GetAnchor();
                 Dbg.Log("anchor=" + anchor.X + "," + anchor.Y);
                 window.ShowCandidates(code, candidates, page, hi, total, anchor);
